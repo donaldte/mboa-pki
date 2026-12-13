@@ -1,0 +1,252 @@
+#!/usr/bin/env bash
+# pki-init : crée la PKI de Mboa Market sur cette machine, une seule fois : la racine, puis l'intermédiaire.
+#   sudo pki-init                                demande la phrase de passe de la racine (deux fois)
+#   printf '%s\n' "$PHRASE" | sudo pki-init      la même, lue sur l'entrée (pour un script)
+#   sudo pki-init --nom nora --domaine formationdevops.xyz
+#                                                sinon : le nom de la machine, et /etc/labo/domaine
+#
+# La racine : 10 ans, une clé EC P-384 chiffrée (AES-256) par ta phrase de passe. Elle ne sert qu'ici,
+# pour signer l'intermédiaire et sa propre CRL : ensuite, on n'y touche plus (« hors ligne »).
+# L'intermédiaire : 5 ans, une clé EC P-384 lisible par le seul compte pki, pathlen:0. C'est elle qui
+# signe tous les certificats, sans phrase de passe : les pipelines tournent seuls.
+# Les deux sont limitées (nameConstraints) aux noms de ta PKI : <nom>.<domaine> et mboa.internal.
+set -euo pipefail
+# shellcheck source=../lib/commun.sh
+. /usr/local/lib/mboa-pki/commun.sh
+
+[ "$(id -u)" -eq 0 ] || erreur "lance-la avec sudo : sudo pki-init"
+id pki > /dev/null 2>&1 || erreur "le compte pki n'existe pas : sudo ./installer, depuis ~/mboa-pki"
+if [ ! -d "$PKI/publics" ] || [ ! -d "$PKI/.travail" ]; then
+	erreur "$PKI n'est pas prêt : sudo ./installer, depuis ~/mboa-pki"
+fi
+
+nom=$(hostname -s)
+nom=${nom,,}
+domaine=$(cat /etc/labo/domaine 2> /dev/null || echo formationdevops.xyz)
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--nom) nom=${2:-} && shift ;;
+	--domaine) domaine=${2:-} && shift ;;
+	-h | --help)
+		sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'
+		exit 0
+		;;
+	*) refus "option inconnue : $1 (pki-init --help)" ;;
+	esac
+	shift
+done
+[[ $nom =~ ^[a-z0-9-]{1,32}$ ]] || refus "nom « $nom » : des minuscules, des chiffres et des tirets"
+[[ $domaine =~ ^[a-z0-9-]+(\.[a-z0-9-]+)+$ ]] || refus "domaine « $domaine » illisible"
+
+if [ -f "$PKI/racine/racine.crt" ]; then
+	erreur "la PKI existe déjà (racine : $(openssl x509 -noout -subject -nameopt multiline -in "$PKI/racine/racine.crt" | sed -n 's/ *commonName *= //p')).
+  Une nouvelle racine rendrait faux tous les certificats émis, et la racine installée sur ton poste.
+  Pour repartir de zéro : sudo mv /srv/pki /srv/pki.avant-$(date +%Y%m%d), puis sudo ./installer et sudo pki-init"
+fi
+
+# --------------------------------------------------------------- la phrase de passe de la racine
+if [ -t 0 ]; then
+	read -rsp "Phrase de passe de la racine (8 caractères au moins, garde-la) : " phrase
+	echo
+	read -rsp "La même, encore une fois : " phrase2
+	echo
+	[ "$phrase" = "$phrase2" ] || refus "les deux phrases ne sont pas les mêmes"
+else
+	IFS= read -r phrase || true
+fi
+[ "${#phrase}" -ge 8 ] || refus "la phrase de passe : 8 caractères au moins"
+export PKI_PHRASE_RACINE=$phrase
+unset phrase phrase2
+
+# --------------------------------------------------------------- les configurations d'openssl
+umask 077
+install -d -o pki -g pki -m 700 "$PKI/racine/certs" "$PKI/intermediaire/certs"
+espace="$nom.$domaine"
+
+cat > "$PKI/racine/openssl.cnf" << FIN
+# La racine de la PKI de Mboa Market ($nom). Elle ne signe que l'intermédiaire, et sa propre CRL.
+# Écrit par pki-init.
+[ ca ]
+default_ca = autorite
+
+[ autorite ]
+dir              = $PKI/racine
+database         = \$dir/index.txt
+new_certs_dir    = \$dir/certs
+certificate      = \$dir/racine.crt
+private_key      = \$dir/racine.key
+crlnumber        = \$dir/crlnumber
+crl              = \$dir/racine.crl
+crl_extensions   = crl_ext
+rand_serial      = yes
+default_md       = sha384
+default_crl_days = 365
+policy           = politique
+unique_subject   = no
+copy_extensions  = none
+preserve         = no
+email_in_dn      = no
+
+[ politique ]
+organizationName       = match
+organizationalUnitName = optional
+commonName             = supplied
+
+[ req ]
+distinguished_name = dn
+string_mask        = utf8only
+default_md         = sha384
+prompt             = no
+
+[ dn ]
+O  = Mboa Market
+CN = Mboa Market Racine $nom
+
+[ v3_racine ]
+basicConstraints     = critical, CA:TRUE, pathlen:1
+keyUsage             = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+nameConstraints      = critical, @noms_permis
+
+[ v3_intermediaire ]
+basicConstraints       = critical, CA:TRUE, pathlen:0
+keyUsage               = critical, keyCertSign, cRLSign
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always
+nameConstraints        = critical, @noms_permis
+
+# Les seuls noms que la PKI peut signer : même volée, la clé ne signerait pas google.com.
+[ noms_permis ]
+permitted;DNS.1   = $espace
+permitted;DNS.2   = mboa.internal
+permitted;email.1 = $espace
+permitted;email.2 = mboa.internal
+permitted;IP.1    = 10.0.0.0/255.0.0.0
+permitted;IP.2    = 172.16.0.0/255.240.0.0
+permitted;IP.3    = 192.168.0.0/255.255.0.0
+permitted;IP.4    = 127.0.0.0/255.0.0.0
+
+[ crl_ext ]
+authorityKeyIdentifier = keyid:always
+FIN
+
+cat > "$PKI/intermediaire/openssl.cnf" << FIN
+# L'intermédiaire de la PKI de Mboa Market ($nom). Elle signe tous les certificats (pki-emettre).
+# Les extensions de chaque certificat viennent du profil de son type ($PKI_PARTAGE/profils/),
+# jamais de la demande (copy_extensions = none) : la CSR propose, l'autorité dispose.
+# Écrit par pki-init.
+[ ca ]
+default_ca = autorite
+
+[ autorite ]
+dir              = $PKI/intermediaire
+database         = \$dir/index.txt
+new_certs_dir    = \$dir/certs
+certificate      = \$dir/intermediaire.crt
+private_key      = \$dir/intermediaire.key
+crlnumber        = \$dir/crlnumber
+crl              = \$dir/intermediaire.crl
+crl_extensions   = crl_ext
+rand_serial      = yes
+default_md       = sha384
+default_crl_days = 7
+policy           = politique
+unique_subject   = no
+copy_extensions  = none
+preserve         = no
+email_in_dn      = no
+
+[ politique ]
+organizationName       = match
+organizationalUnitName = optional
+commonName             = supplied
+
+[ req ]
+distinguished_name = dn
+string_mask        = utf8only
+default_md         = sha256
+prompt             = no
+
+[ dn ]
+O  = Mboa Market
+CN = Mboa Market Intermediaire $nom
+
+[ crl_ext ]
+authorityKeyIdentifier = keyid:always
+FIN
+
+for autorite in racine intermediaire; do
+	: > "$PKI/$autorite/index.txt"
+	echo "unique_subject = no" > "$PKI/$autorite/index.txt.attr"
+	echo 1000 > "$PKI/$autorite/crlnumber"
+done
+
+# --------------------------------------------------------------- la racine
+echo "La racine : une clé EC P-384, chiffrée par ta phrase de passe…"
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -aes-256-cbc \
+	-pass env:PKI_PHRASE_RACINE -out "$PKI/racine/racine.key"
+openssl req -new -x509 -config "$PKI/racine/openssl.cnf" -extensions v3_racine \
+	-key "$PKI/racine/racine.key" -passin env:PKI_PHRASE_RACINE -days 3650 \
+	-subj "/O=Mboa Market/OU=PKI de $nom/CN=Mboa Market Racine $nom" -out "$PKI/racine/racine.crt"
+
+# --------------------------------------------------------------- l'intermédiaire
+echo "L'intermédiaire : sa clé, sa demande, signée par la racine…"
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$PKI/intermediaire/intermediaire.key"
+openssl req -new -config "$PKI/intermediaire/openssl.cnf" -key "$PKI/intermediaire/intermediaire.key" \
+	-subj "/O=Mboa Market/OU=PKI de $nom/CN=Mboa Market Intermediaire $nom" -out "$PKI/intermediaire/intermediaire.csr"
+openssl ca -batch -config "$PKI/racine/openssl.cnf" -extensions v3_intermediaire -days 1825 -notext \
+	-passin env:PKI_PHRASE_RACINE -in "$PKI/intermediaire/intermediaire.csr" \
+	-out "$PKI/intermediaire/intermediaire.crt" 2> "$PKI/.travail/init.log" ||
+	{
+		cat "$PKI/.travail/init.log" >&2
+		erreur "la racine n'a pas pu signer l'intermédiaire"
+	}
+openssl verify -CAfile "$PKI/racine/racine.crt" "$PKI/intermediaire/intermediaire.crt" > /dev/null ||
+	erreur "l'intermédiaire ne se vérifie pas avec la racine"
+
+# --------------------------------------------------------------- les CRL, et ce qui est public
+echo "Les CRL, et les fichiers publics…"
+openssl ca -config "$PKI/racine/openssl.cnf" -gencrl -passin env:PKI_PHRASE_RACINE \
+	-out "$PKI/racine/racine.crl" 2> "$PKI/.travail/init.log" ||
+	{
+		cat "$PKI/.travail/init.log" >&2
+		erreur "la CRL de la racine n'a pas pu être générée"
+	}
+unset PKI_PHRASE_RACINE
+umask 022
+install -d -m 755 "$PKI/publics/certs"
+install -m 644 "$PKI/racine/racine.crt" "$PKI/publics/racine.crt"
+install -m 644 "$PKI/intermediaire/intermediaire.crt" "$PKI/publics/intermediaire.crt"
+install -m 644 "$PKI/racine/racine.crl" "$PKI/publics/racine.crl"
+cat "$PKI/publics/intermediaire.crt" "$PKI/publics/racine.crt" > "$PKI/publics/chaine.pem"
+chmod 644 "$PKI/publics/chaine.pem"
+publier_crl
+
+printf 'NOM=%s\nDOMAINE=%s\nCREE_LE=%s\n' "$nom" "$domaine" "$(date --iso-8601=seconds)" > "$PKI/pki.conf"
+journaliser "init nom=$nom domaine=$domaine par=${SUDO_USER:-root}"
+
+# Tout appartient au compte pki ; les clés et les bases restent fermées aux autres.
+chown -R pki:pki "$PKI"
+chmod 700 "$PKI/racine" "$PKI/intermediaire" "$PKI/.travail"
+chmod 600 "$PKI/racine/racine.key" "$PKI/intermediaire/intermediaire.key"
+chmod 644 "$PKI/pki.conf" "$PKI/journal"
+
+# --------------------------------------------------------------- le résumé
+fin_racine=$(jour "$(date_fin "$PKI/racine/racine.crt")")
+fin_inter=$(jour "$(date_fin "$PKI/intermediaire/intermediaire.crt")")
+cat << FIN
+
+La PKI de Mboa Market est créée ($nom).
+
+  Racine         Mboa Market Racine $nom          jusqu'au $fin_racine   sa clé est chiffrée par ta phrase
+  Intermédiaire  Mboa Market Intermediaire $nom   jusqu'au $fin_inter   c'est elle qui signe
+  Noms permis    $espace, mboa.internal, et des IPv4 privées
+
+  À installer sur ton poste : $PKI/publics/racine.crt
+    SHA-256  $(openssl x509 -noout -fingerprint -sha256 -in "$PKI/racine/racine.crt" | cut -d= -f2)
+    SHA-1    $(openssl x509 -noout -fingerprint -sha1 -in "$PKI/racine/racine.crt" | cut -d= -f2)
+             (Windows affiche celle-ci, sous « Empreinte numérique » : compare avant d'installer)
+
+  Garde ta phrase de passe : sans elle, plus de nouvel intermédiaire, ni de nouvelle CRL de la racine
+  (celle-ci vaut un an).
+FIN

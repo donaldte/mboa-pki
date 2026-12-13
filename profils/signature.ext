@@ -1,0 +1,7 @@
+# codeSigning : signer du code, des paquets, des artefacts de build
+# Profil « signature » de la PKI de Mboa Market : lu par pki-emettre (openssl ca -extfile).
+basicConstraints       = critical, CA:FALSE
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always
+keyUsage               = critical, digitalSignature
+extendedKeyUsage       = codeSigning

@@ -1,0 +1,23 @@
+# La CI : à chaque pull request, et sur main. Les scripts relus par ShellCheck.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Les scripts
+        run: shellcheck -x installer bin/* lib/commun.sh
+
+      - name: La règle sudo
+        run: visudo -cf sudoers/mboa-pki

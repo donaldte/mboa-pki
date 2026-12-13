@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# installer : pose la PKI de Mboa Market sur cette machine. Depuis ~/mboa-pki : sudo ./installer
+# Relance-le après chaque modification des scripts : il met à jour, sans toucher aux certificats.
+#
+# Ce qu'il pose :
+#   - le compte système pki (sans mot de passe ni shell) : le seul qui lit les clés de l'autorité ;
+#   - /srv/pki et ses dossiers (racine/ et intermediaire/ fermés aux autres comptes) ;
+#   - les commandes pki-* dans /usr/local/sbin, et les profils dans /usr/local/share/mboa-pki/profils ;
+#   - la règle sudo de Jenkins (/etc/sudoers.d/mboa-pki), vérifiée par visudo avant d'être posée ;
+#   - le minuteur pki-renouveler.timer, chaque nuit.
+# Il ne crée pas l'autorité : c'est sudo pki-init, ensuite.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+
+ici=$(cd "$(dirname "$0")" && pwd)
+erreur() {
+	printf 'Erreur : %s\n' "$*" >&2
+	exit 1
+}
+[ "$(id -u)" -eq 0 ] || erreur "lance-le avec sudo : sudo ./installer"
+for outil in openssl flock runuser visudo; do
+	command -v "$outil" > /dev/null || erreur "il manque la commande $outil"
+done
+
+if ! id pki > /dev/null 2>&1; then
+	useradd --system --user-group --home-dir /srv/pki --no-create-home --shell /usr/sbin/nologin \
+		--comment "PKI de Mboa Market" pki
+	echo "  le compte pki est créé"
+fi
+
+install -d -o pki -g pki -m 755 /srv/pki /srv/pki/emis /srv/pki/revoques /srv/pki/publics /srv/pki/publics/certs
+install -d -o pki -g pki -m 700 /srv/pki/racine /srv/pki/intermediaire /srv/pki/.travail
+[ -e /srv/pki/journal ] || install -o pki -g pki -m 644 /dev/null /srv/pki/journal
+
+install -d -m 755 /usr/local/lib/mboa-pki /usr/local/share/mboa-pki/profils
+install -m 644 "$ici/lib/commun.sh" /usr/local/lib/mboa-pki/commun.sh
+for commande in "$ici"/bin/pki-*; do
+	install -m 755 "$commande" "/usr/local/sbin/$(basename "$commande")"
+done
+install -m 644 "$ici"/profils/*.ext /usr/local/share/mboa-pki/profils/
+install -m 644 "$ici/README.md" /usr/local/share/mboa-pki/README.md
+echo "  les commandes : $(cd "$ici/bin" && echo pki-*)"
+
+# La règle sudo, vérifiée avant d'être posée : une règle cassée bloquerait sudo pour tout le monde.
+visudo -cqf "$ici/sudoers/mboa-pki" || erreur "sudoers/mboa-pki n'est pas valide : visudo -cf sudoers/mboa-pki"
+install -m 440 "$ici/sudoers/mboa-pki" /etc/sudoers.d/mboa-pki
+echo "  la règle sudo de Jenkins : /etc/sudoers.d/mboa-pki"
+
+install -m 644 "$ici/systemd/pki-renouveler.service" "$ici/systemd/pki-renouveler.timer" /etc/systemd/system/
+if systemctl daemon-reload 2> /dev/null && systemctl enable --now pki-renouveler.timer > /dev/null 2>&1; then
+	echo "  le minuteur : pki-renouveler.timer, chaque nuit"
+else
+	echo "  le minuteur n'a pas pu démarrer : sudo systemctl status pki-renouveler.timer"
+fi
+
+id jenkins > /dev/null 2>&1 || echo "  Attention : pas de compte jenkins sur cette machine (le projet 4 est-il fait ?)"
+
+if [ -f /srv/pki/racine/racine.crt ]; then
+	echo "La PKI est à jour : commandes, profils, règle sudo, minuteur. Les certificats n'ont pas bougé."
+else
+	echo "La PKI est installée. La suite : sudo pki-init"
+fi

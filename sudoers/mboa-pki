@@ -1,0 +1,6 @@
+# /etc/sudoers.d/mboa-pki : posé par ~/mboa-pki/installer (vérifié par visudo avant).
+# Jenkins demande à la PKI d'émettre, de révoquer, d'exporter et de lister, en tant que pki, sans mot de
+# passe. Rien d'autre : il ne lit jamais les clés de l'autorité, et ne devient jamais root.
+Cmnd_Alias PKI_PIPELINES = /usr/local/sbin/pki-emettre, /usr/local/sbin/pki-revoquer, \
+                           /usr/local/sbin/pki-exporter, /usr/local/sbin/pki-lister
+jenkins ALL = (pki) NOPASSWD: PKI_PIPELINES

@@ -1,0 +1,7 @@
+# serverAuth : un serveur TLS (HTTPS, API, base de données…)
+# Profil « serveur » de la PKI de Mboa Market : lu par pki-emettre (openssl ca -extfile).
+basicConstraints       = critical, CA:FALSE
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always
+keyUsage               = critical, digitalSignature
+extendedKeyUsage       = serverAuth

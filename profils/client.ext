@@ -1,0 +1,7 @@
+# clientAuth : un client TLS qui prouve qui il est (mTLS)
+# Profil « client » de la PKI de Mboa Market : lu par pki-emettre (openssl ca -extfile).
+basicConstraints       = critical, CA:FALSE
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always
+keyUsage               = critical, digitalSignature
+extendedKeyUsage       = clientAuth

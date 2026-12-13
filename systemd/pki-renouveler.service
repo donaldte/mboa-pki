@@ -1,0 +1,16 @@
+# Posé par ~/mboa-pki/installer. Lancé chaque nuit par pki-renouveler.timer.
+[Unit]
+Description=PKI de Mboa Market : renouveler les certificats, republier la CRL
+Documentation=file:///usr/local/share/mboa-pki/README.md
+
+[Service]
+Type=oneshot
+User=pki
+Group=pki
+ExecStart=/usr/local/sbin/pki-renouveler
+# Il n'écrit que dans /srv/pki, et ne peut pas devenir plus que pki.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/pki
+ProtectHome=yes
+PrivateTmp=yes

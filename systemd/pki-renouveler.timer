@@ -1,0 +1,12 @@
+# Posé par ~/mboa-pki/installer : sudo systemctl list-timers pki-renouveler.timer
+[Unit]
+Description=PKI de Mboa Market : chaque nuit, renouveler les certificats et republier la CRL
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+RandomizedDelaySec=30min
+# Machine éteinte à 3 h : il tourne au démarrage suivant.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

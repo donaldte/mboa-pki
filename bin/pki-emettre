@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# pki-emettre : émet un certificat de la PKI de Mboa Market. C'est ce que lance le pipeline pki-emettre.
+#   sudo pki-emettre --cn jenkins.nora.formationdevops.xyz --type serveur --duree 90 --renouveler oui
+#   sudo pki-emettre --cn nora --type client --duree 30
+#   sudo pki-emettre --cn paiement.mboa.internal --san "IP:10.0.0.5" --type serveur-client
+#
+#   --cn NOM              le nom commun (obligatoire) : un nom de machine, ou un nom de personne ou de service
+#   --san LISTE           les autres noms, séparés par des virgules : DNS:…, IP:…, email:…
+#                         (pour un serveur, le CN y est ajouté : les navigateurs ne lisent que le SAN)
+#   --type TYPE           serveur, client, serveur-client, donnees, signature, email, horodatage, ocsp
+#   --duree JOURS         de 1 à 397 (90 par défaut)
+#   --renouveler oui|non  renouvelé tout seul aux deux tiers de sa vie (pki-renouveler, chaque nuit)
+#   --remplacer oui|non   si un certificat valide porte déjà ce nom : le remplacer (l'ancien est révoqué)
+#   --par QUI             qui le demande (le pipeline met le compte Jenkins), pour le journal
+#   --trace BUILD         depuis quel build (le pipeline met $BUILD_TAG), pour le journal
+#   --essai               vérifie tout et dit ce qui serait fait, sans rien signer
+#
+# Ce qu'il produit, dans /srv/pki/emis/<cn>/ :
+#   cle.pem         la clé privée : le compte pki et root seulement
+#   certificat.pem  le certificat ; une copie publique dans /srv/pki/publics/certs/<série>.pem
+#   chaine.pem      l'intermédiaire, à servir avec le certificat
+#   complet.pem     le certificat suivi de l'intermédiaire (nginx, Traefik, HAProxy…)
+#   infos           ce qui a été demandé ; pki-renouveler le relit
+#
+# Codes de sortie : 0 émis (ou essai valide) · 2 demande refusée · 3 le nom est déjà pris · 1 autre erreur
+set -euo pipefail
+# shellcheck source=../lib/commun.sh
+. /usr/local/lib/mboa-pki/commun.sh
+en_tant_que_pki "$@"
+charger_config
+
+cn="" san="" type=serveur duree=90 renouveler=non remplacer=non par="" trace="" essai=0 renouvellement=0
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--cn | --san | --type | --duree | --renouveler | --remplacer | --par | --trace)
+		[ $# -ge 2 ] || refus "$1 : il manque la valeur"
+		case "$1" in
+		--cn) cn=${2,,} ;;
+		--san) san=$2 ;;
+		--type) type=${2,,} ;;
+		--duree) duree=$2 ;;
+		--renouveler) renouveler=$(oui_non "$2") || refus "--renouveler : oui ou non" ;;
+		--remplacer) remplacer=$(oui_non "$2") || refus "--remplacer : oui ou non" ;;
+		--par) par=$2 ;;
+		--trace) trace=$2 ;;
+		esac
+		shift
+		;;
+	--essai) essai=1 ;;
+	--renouvellement) renouvellement=1 ;; # pour pki-renouveler : l'ancien reste valide jusqu'à sa fin
+	-h | --help)
+		sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
+		exit 0
+		;;
+	*) refus "option inconnue : $1 (pki-emettre --help)" ;;
+	esac
+	shift
+done
+
+# --------------------------------------------------------------- la demande est-elle valide ?
+case " $TYPES " in
+*" $type "*) ;;
+*) refus "type « $type » inconnu. Les types : $TYPES" ;;
+esac
+verifier_cn "$cn"
+verifier_duree "$duree"
+par=${par:-${SUDO_USER:-$(id -un)}}
+trace=${trace:-manuel}
+verifier_trace "$par"
+verifier_trace "$trace"
+san=$(normaliser_san "$san" "$type")
+
+case "${TYPE_SAN[$type]}" in
+requis)
+	# Un serveur : son nom doit être dans le SAN. Le CN y est ajouté s'il est un nom de machine.
+	if nom_dns_valide "$cn"; then
+		case ", $san, " in
+		*", DNS:$cn, "*) ;;
+		*) san="DNS:$cn${san:+, $san}" ;;
+		esac
+	fi
+	[[ $san == *DNS:* || $san == *IP:* ]] ||
+		refus "type $type : il faut un nom de machine. Un CN complet (web.$PKI_NOM.$PKI_DOMAINE), ou un SAN DNS:… ou IP:…"
+	;;
+email)
+	[[ $san == *email:* ]] || refus "type email : il faut une adresse dans le SAN (email:$cn@mboa.internal)"
+	;;
+esac
+
+maintenant=$(date +%s)
+fin_intermediaire=$(date_fin "$PKI/intermediaire/intermediaire.crt")
+reste=$(((fin_intermediaire - maintenant) / 86400))
+[ "$duree" -lt "$reste" ] ||
+	refus "durée $duree jours : l'intermédiaire expire dans $reste jours, et un certificat ne peut pas lui survivre"
+
+# Un certificat valide porte-t-il déjà ce nom ?
+ancienne=""
+if [ -f "$PKI/emis/$cn/infos" ]; then
+	ancienne=$(lire_info "$PKI/emis/$cn/infos" serie)
+	if [ -n "$ancienne" ] && certificat_valide "$ancienne"; then
+		if [ "$renouvellement" = 0 ] && [ "$remplacer" = non ]; then
+			printf "Refusé : un certificat valide porte déjà le nom %s (série %s, jusqu'au %s).\n" \
+				"$cn" "$ancienne" "$(jour "$(date_fin "$PKI/emis/$cn/certificat.pem")")" >&2
+			printf "  Pour le remplacer : coche REMPLACER (l'ancien sera révoqué, raison superseded).\n" >&2
+			exit 3
+		fi
+	else
+		ancienne="" # expiré ou déjà révoqué : rien à révoquer
+	fi
+fi
+
+if [ "${TYPE_CLE[$type]}" = rsa ]; then cle="RSA 3072"; else cle="EC P-256"; fi
+role=$(sed -n '1s/^# *//p' "$PKI_PARTAGE/profils/$type.ext")
+fin_prevue=$((maintenant + duree * 86400))
+plan() {
+	ligne "CN" "$cn"
+	ligne "type" "$type · $role"
+	ligne "noms (SAN)" "${san:-aucun}"
+	ligne "clé" "$cle, créée ici, qui ne quitte pas la PKI"
+	ligne "durée" "$duree jours, jusqu'au $(jour "$fin_prevue")"
+	if [ "$renouveler" = oui ]; then
+		ligne "renouveler" "oui, tout seul vers le $(jour $((maintenant + duree * 86400 * 2 / 3)))"
+	else
+		ligne "renouveler" "non : il expirera le $(jour "$fin_prevue")"
+	fi
+	if [ -n "$ancienne" ] && [ "$renouvellement" = 0 ]; then
+		ligne "remplace" "la série $ancienne, qui $1 révoquée (superseded)"
+	fi
+}
+
+if [ "$essai" = 1 ]; then
+	echo "Demande valide, rien n'est signé (essai) :"
+	plan sera
+	exit 0
+fi
+
+# --------------------------------------------------------------- émettre
+verrouiller
+travail=$(mktemp -d "$PKI/.travail/emission.XXXXXX")
+trap 'rm -rf -- "$travail"' EXIT
+
+umask 077
+if [ "${TYPE_CLE[$type]}" = rsa ]; then
+	openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$travail/cle.pem" 2> /dev/null
+else
+	openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$travail/cle.pem"
+fi
+openssl req -new -config "$PKI/intermediaire/openssl.cnf" -key "$travail/cle.pem" \
+	-subj "/O=Mboa Market/OU=$type/CN=$cn" -out "$travail/demande.csr"
+umask 022
+
+# Les extensions : le profil du type, puis les noms. Rien ne vient de la demande.
+cp "$PKI_PARTAGE/profils/$type.ext" "$travail/extensions.cnf"
+if [ -n "$san" ]; then
+	printf 'subjectAltName = %s\n' "$san" >> "$travail/extensions.cnf"
+fi
+
+openssl ca -batch -config "$PKI/intermediaire/openssl.cnf" -extfile "$travail/extensions.cnf" \
+	-days "$duree" -notext -in "$travail/demande.csr" -out "$travail/certificat.pem" 2> "$travail/ca.log" ||
+	{
+		cat "$travail/ca.log" >&2
+		erreur "l'intermédiaire a refusé de signer"
+	}
+rm -f "$travail/ca.log"
+serie=$(openssl x509 -noout -serial -in "$travail/certificat.pem" | cut -d= -f2)
+install -m 644 "$travail/certificat.pem" "$PKI/publics/certs/$serie.pem"
+
+# Vérifié comme le ferait un client : la chaîne jusqu'à la racine, et les noms permis.
+if ! openssl verify -CAfile "$PKI/publics/racine.crt" -untrusted "$PKI/publics/intermediaire.crt" \
+	"$travail/certificat.pem" > "$travail/verification.log" 2>&1; then
+	cat "$travail/verification.log" >&2
+	openssl ca -config "$PKI/intermediaire/openssl.cnf" -revoke "$PKI/publics/certs/$serie.pem" \
+		-crl_reason unspecified 2> /dev/null || true
+	publier_crl
+	erreur "le certificat signé ne se vérifie pas : il est révoqué tout de suite (série $serie)"
+fi
+rm -f "$travail/verification.log"
+
+cp "$PKI/publics/intermediaire.crt" "$travail/chaine.pem"
+cat "$travail/certificat.pem" "$travail/chaine.pem" > "$travail/complet.pem"
+cat > "$travail/infos" << FIN
+cn=$cn
+type=$type
+san=$san
+duree=$duree
+renouveler=$renouveler
+serie=$serie
+emis_le=$(date --iso-8601=seconds)
+expire_le=$(date -d "@$(date_fin "$travail/certificat.pem")" --iso-8601=seconds)
+par=$par
+trace=$trace
+FIN
+chmod 644 "$travail/certificat.pem" "$travail/chaine.pem" "$travail/complet.pem" "$travail/demande.csr" \
+	"$travail/extensions.cnf" "$travail/infos"
+chmod 600 "$travail/cle.pem"
+
+# L'ancien certificat de ce nom : révoqué s'il est remplacé ; sinon (renouvellement, ou expiré), son
+# dossier laisse la place. Le nouveau dossier arrive d'un coup (mv) : jamais de demi-certificat.
+if [ -n "$ancienne" ] && [ "$renouvellement" = 0 ]; then
+	revoquer_serie "$ancienne" superseded
+	journaliser "revoquer cn=$cn serie=$ancienne raison=superseded par=$par trace=$trace"
+fi
+if [ -d "$PKI/emis/$cn" ]; then
+	ancien=$(mktemp -d "$PKI/.travail/ancien.XXXXXX")
+	mv "$PKI/emis/$cn" "$ancien/"
+	rm -rf -- "${ancien:?}"
+fi
+chmod 755 "$travail"
+mv "$travail" "$PKI/emis/$cn"
+
+action=emettre
+[ "$renouvellement" = 1 ] && action=renouveler
+journaliser "$action cn=$cn type=$type serie=$serie duree=$duree renouveler=$renouveler san=${san// /} par=$par trace=$trace"
+
+echo "Certificat émis : $cn"
+plan est
+ligne "série" "$serie"
+ligne "fichiers" "$PKI/emis/$cn/ : certificat.pem, chaine.pem, complet.pem, cle.pem (pki seulement)"

@@ -1,0 +1,7 @@
+# serverAuth et clientAuth : un nœud qui sert et se connecte (réplication, cluster)
+# Profil « serveur-client » de la PKI de Mboa Market : lu par pki-emettre (openssl ca -extfile).
+basicConstraints       = critical, CA:FALSE
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always
+keyUsage               = critical, digitalSignature
+extendedKeyUsage       = serverAuth, clientAuth

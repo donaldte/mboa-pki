@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# pki-revoquer : révoque un certificat de la PKI de Mboa Market, et republie la CRL. C'est ce que lance
+# le pipeline pki-revoquer.
+#   sudo pki-revoquer --cn nora --raison keyCompromise
+#   sudo pki-revoquer --serie 5A3F… --raison superseded
+#   sudo pki-revoquer --cn nora --essai        montre le certificat visé, sans rien révoquer
+#   sudo pki-revoquer --cn nora --trouver      écrit seulement sa série (le pipeline s'en sert)
+#
+#   --cn NOM                 le certificat en service de ce nom
+#   --serie SÉRIE            ou une série précise (pki-lister les donne). Les deux : ils doivent concorder.
+#   --raison RAISON          keyCompromise         la clé est volée, perdue, ou a fuité
+#                            superseded            remplacé par un autre
+#                            cessationOfOperation  le service est arrêté
+#                            affiliationChanged    la personne a changé de poste, ou est partie
+#                            unspecified           sans raison donnée
+#   --par QUI, --trace BUILD pour le journal (le pipeline les remplit)
+#
+# C'est définitif : un certificat révoqué ne revient pas. Les clients qui lisent la CRL
+# (/srv/pki/publics/crl.pem) le refusent dès qu'ils ont la nouvelle.
+set -euo pipefail
+# shellcheck source=../lib/commun.sh
+. /usr/local/lib/mboa-pki/commun.sh
+en_tant_que_pki "$@"
+charger_config
+
+cn="" serie="" raison=unspecified par="" trace="" mode=revoquer
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--cn | --serie | --raison | --par | --trace)
+		[ $# -ge 2 ] || refus "$1 : il manque la valeur"
+		case "$1" in
+		--cn) cn=${2,,} ;;
+		--serie) serie=$2 ;;
+		--raison) raison=$2 ;;
+		--par) par=$2 ;;
+		--trace) trace=$2 ;;
+		esac
+		shift
+		;;
+	--essai) mode=essai ;;
+	--trouver) mode=trouver ;;
+	-h | --help)
+		sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+		exit 0
+		;;
+	*) refus "option inconnue : $1 (pki-revoquer --help)" ;;
+	esac
+	shift
+done
+
+# --------------------------------------------------------------- quel certificat ?
+cn=${cn//[[:space:]]/}
+serie=${serie//[[:space:]:]/}
+serie=${serie^^}
+[ -n "$cn$serie" ] || refus "dis quel certificat révoquer : --cn NOM, ou --serie SÉRIE (sudo pki-lister)"
+case " $RAISONS " in
+*" $raison "*) ;;
+*) refus "raison « $raison » inconnue. Les raisons : $RAISONS" ;;
+esac
+par=${par:-${SUDO_USER:-$(id -un)}}
+trace=${trace:-manuel}
+verifier_trace "$par"
+verifier_trace "$trace"
+
+if [ -n "$cn" ]; then
+	verifier_cn "$cn"
+	serie_du_nom=$(lire_info "$PKI/emis/$cn/infos" serie)
+	[ -n "$serie_du_nom" ] || refus "aucun certificat en service ne s'appelle « $cn » (sudo pki-lister)"
+	if [ -n "$serie" ] && [ "$serie" != "$serie_du_nom" ]; then
+		refus "la série $serie n'est pas celle du certificat en service de « $cn » ($serie_du_nom)"
+	fi
+	serie=$serie_du_nom
+fi
+[[ $serie =~ ^[0-9A-F]{2,64}$ ]] || refus "série « $serie » : des chiffres hexadécimaux (sudo pki-lister)"
+certificat="$PKI/publics/certs/$serie.pem"
+etat=$(etat_serie "$serie")
+if [ -z "$etat" ] || [ ! -f "$certificat" ]; then
+	refus "la série $serie n'a pas été émise par cette PKI (sudo pki-lister)"
+fi
+if [ "$etat" = R ]; then
+	refus "la série $serie est déjà révoquée"
+fi
+
+if [ "$mode" = trouver ]; then
+	echo "$serie"
+	exit 0
+fi
+
+champ() { openssl x509 -noout -subject -nameopt multiline -in "$certificat" | sed -n "s/^ *$1 *= //p"; }
+noms=$(openssl x509 -noout -ext subjectAltName -in "$certificat" 2> /dev/null | sed -n '2,$s/^ *//p')
+fin=$(date_fin "$certificat")
+if [ "$fin" -lt "$(date +%s)" ]; then
+	etat_texte="expiré depuis le $(jour "$fin")"
+else
+	etat_texte="valide, jusqu'au $(jour "$fin")"
+fi
+montrer() {
+	ligne "CN" "$(champ commonName)"
+	ligne "type" "$(champ organizationalUnitName)"
+	ligne "noms (SAN)" "${noms:-aucun}"
+	ligne "série" "$serie"
+	ligne "état" "$etat_texte"
+	ligne "raison" "$raison"
+}
+
+if [ "$mode" = essai ]; then
+	echo "Le certificat à révoquer (rien n'est révoqué : essai) :"
+	montrer
+	exit 0
+fi
+
+# --------------------------------------------------------------- révoquer
+verrouiller
+revoquer_serie "$serie" "$raison"
+etat_texte="révoqué ; il aurait expiré le $(jour "$fin")"
+journaliser "revoquer cn=$(champ commonName) serie=$serie raison=$raison par=$par trace=$trace"
+
+echo "Certificat révoqué :"
+montrer
+numero=$(openssl crl -noout -crlnumber -in "$PKI/publics/intermediaire.crl" | cut -d= -f2 | sed 's/^0x//')
+prochaine=$(openssl crl -noout -nextupdate -in "$PKI/publics/intermediaire.crl" | cut -d= -f2)
+ligne "CRL" "n° $numero, publiée dans $PKI/publics/ (crl.pem), valable jusqu'au $(date -d "$prochaine" +%d/%m/%Y)"

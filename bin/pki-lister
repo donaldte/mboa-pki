@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# pki-lister : les certificats de la PKI de Mboa Market, d'après sa base (index.txt).
+#   sudo pki-lister             tous : valides, révoqués, expirés
+#   sudo pki-lister --valides   seulement ceux qui sont en service
+set -euo pipefail
+# shellcheck source=../lib/commun.sh
+. /usr/local/lib/mboa-pki/commun.sh
+en_tant_que_pki "$@"
+charger_config
+
+seulement_valides=0
+case "${1:-}" in
+"") ;;
+--valides) seulement_valides=1 ;;
+-h | --help)
+	sed -n '2,4p' "$0" | sed 's/^# \{0,1\}//'
+	exit 0
+	;;
+*) refus "option inconnue : $1 (pki-lister --help)" ;;
+esac
+
+# Le drapeau « renouveler » de chaque certificat en service : dans son dossier, emis/<cn>/infos.
+declare -A renouvelle=()
+for infos in "$PKI"/emis/*/infos; do
+	[ -f "$infos" ] || continue
+	renouvelle[$(lire_info "$infos" serie)]=$(lire_info "$infos" renouveler)
+done
+
+maintenant=$(date -u +%y%m%d%H%M%S)
+colonne() { # colonne TEXTE LARGEUR : le texte, puis des espaces (les accents comptent pour un)
+	printf '%s%*s' "$1" $(($2 - ${#1})) ""
+}
+colonne "ÉTAT" 9; colonne "EXPIRE LE" 12; colonne "TYPE" 16; colonne "RENOUV." 9; colonne "SÉRIE" 19; echo "CN"
+# index.txt : état, expiration, révocation (date,raison), série, fichier, sujet ; séparés par des
+# tabulations, et un champ peut être vide : awk les lit sans les fusionner.
+while IFS='|' read -r statut expire revoque serie sujet; do
+	[ -n "$serie" ] || continue
+	cn=$(sed -n 's#.*/CN=\([^/]*\).*#\1#p' <<< "$sujet")
+	type=$(sed -n 's#.*/OU=\([^/]*\).*#\1#p' <<< "$sujet")
+	jour_fin="${expire:4:2}/${expire:2:2}/20${expire:0:2}"
+	case "$statut" in
+	V) if [[ ${expire%Z} < $maintenant ]]; then etat="expiré"; else etat=valide; fi ;;
+	R) etat="révoqué" ;;
+	E) etat="expiré" ;;
+	*) etat=$statut ;;
+	esac
+	[ "$seulement_valides" = 1 ] && [ "$etat" != valide ] && continue
+	note=""
+	if [ "$statut" = R ]; then
+		note="  (${revoque#*,}, le ${revoque:4:2}/${revoque:2:2}/20${revoque:0:2})"
+	fi
+	court=$serie
+	[ "${#serie}" -gt 16 ] && court="${serie:0:16}…"
+	colonne "$etat" 9
+	colonne "$jour_fin" 12
+	colonne "${type:--}" 16
+	colonne "${renouvelle[$serie]:--}" 9
+	colonne "$court" 19
+	echo "$cn$note"
+done < <(awk -F'\t' '{ print $1 "|" $2 "|" $3 "|" $4 "|" $6 }' "$PKI/intermediaire/index.txt")
+echo
+echo "Les séries complètes : $PKI/publics/certs/ · le journal : $PKI/journal"

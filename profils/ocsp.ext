@@ -1,0 +1,9 @@
+# OCSPSigning : un répondeur OCSP, qui dit en direct si un certificat est révoqué
+# Profil « ocsp » de la PKI de Mboa Market : lu par pki-emettre (openssl ca -extfile).
+basicConstraints       = critical, CA:FALSE
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always
+keyUsage               = critical, digitalSignature
+extendedKeyUsage       = OCSPSigning
+# Le répondeur ne vérifie pas son propre certificat (sinon, il se demanderait à lui-même).
+noCheck                = ignored

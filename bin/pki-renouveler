@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# pki-renouveler : chaque nuit (pki-renouveler.timer), renouvelle les certificats marqués
+# « renouveler=oui » arrivés aux deux tiers de leur vie, puis republie la CRL (elle a une date de fin,
+# elle aussi : sept jours).
+#   sudo pki-renouveler                  ce que fait le minuteur
+#   sudo pki-renouveler --essai          dit ce qu'il ferait, sans rien changer
+#   sudo pki-renouveler --forcer NOM     renouvelle ce certificat tout de suite (pour voir)
+#
+# Le nouveau certificat (nouvelle clé, nouvelle série) prend la place de l'ancien dans
+# /srv/pki/emis/<nom>/. L'ancien reste valide jusqu'à sa fin, le temps que le service prenne le
+# nouveau : pour Jenkins, au prochain déploiement Ansible, qui l'insère.
+set -euo pipefail
+# shellcheck source=../lib/commun.sh
+. /usr/local/lib/mboa-pki/commun.sh
+en_tant_que_pki "$@"
+charger_config
+
+essai=0 force=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--essai) essai=1 ;;
+	--forcer)
+		[ $# -ge 2 ] || refus "--forcer : il manque le nom"
+		force=${2,,}
+		verifier_cn "$force"
+		[ -f "$PKI/emis/$force/infos" ] || refus "aucun certificat en service ne s'appelle « $force » (sudo pki-lister)"
+		shift
+		;;
+	-h | --help)
+		sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+		exit 0
+		;;
+	*) refus "option inconnue : $1 (pki-renouveler --help)" ;;
+	esac
+	shift
+done
+
+maintenant=$(date +%s)
+renouveles=0 erreurs=0
+for infos in "$PKI"/emis/*/infos; do
+	[ -f "$infos" ] || continue
+	dossier=$(dirname "$infos")
+	cn=$(lire_info "$infos" cn)
+	[ -n "$force" ] && [ "$cn" != "$force" ] && continue
+	if [ -z "$force" ] && [ "$(lire_info "$infos" renouveler)" != oui ]; then
+		continue
+	fi
+	debut=$(date_debut "$dossier/certificat.pem")
+	fin=$(date_fin "$dossier/certificat.pem")
+	seuil=$((debut + (fin - debut) * 2 / 3))
+	if [ -z "$force" ] && [ "$maintenant" -lt "$seuil" ]; then
+		[ "$essai" = 1 ] && printf '  %-40s pas encore : le %s (expire le %s)\n' "$cn" "$(jour "$seuil")" "$(jour "$fin")"
+		continue
+	fi
+	if [ "$essai" = 1 ]; then
+		printf '  %-40s À RENOUVELER (expire le %s)\n' "$cn" "$(jour "$fin")"
+		continue
+	fi
+	echo "Renouvellement de $cn (il expire le $(jour "$fin"))…"
+	if /usr/local/sbin/pki-emettre --renouvellement --cn "$cn" --san "$(lire_info "$infos" san)" \
+		--type "$(lire_info "$infos" type)" --duree "$(lire_info "$infos" duree)" --renouveler oui \
+		--par pki-renouveler --trace "${force:+force-}minuteur"; then
+		renouveles=$((renouveles + 1))
+	else
+		erreurs=$((erreurs + 1))
+		echo "  ÉCHEC du renouvellement de $cn : il expire le $(jour "$fin")" >&2
+	fi
+done
+
+[ "$essai" = 1 ] && exit 0
+
+# La base (les certificats expirés passent en E), puis une CRL neuve.
+verrouiller
+openssl ca -config "$PKI/intermediaire/openssl.cnf" -updatedb 2> /dev/null || true
+publier_crl
+journaliser "renouveler-tour renouveles=$renouveles erreurs=$erreurs"
+echo "Renouvelés : $renouveles, échecs : $erreurs. CRL republiée (valable jusqu'au $(date -d "$(openssl crl -noout -nextupdate -in "$PKI/publics/intermediaire.crl" | cut -d= -f2)" +%d/%m/%Y))."
+[ "$erreurs" -eq 0 ]

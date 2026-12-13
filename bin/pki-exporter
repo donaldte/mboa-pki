@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# pki-exporter : écrit sur la sortie un fichier PKCS#12 (la clé, le certificat et la chaîne), protégé par
+# un mot de passe lu sur l'entrée. Pour un poste ou une personne : un navigateur, un trousseau, un client.
+#   printf '%s' "$MOT_DE_PASSE" | sudo pki-exporter --cn nora > nora.p12
+#   … --format compatible    3DES et SHA-1, pour macOS et les anciens Windows qui refusent le format moderne
+#
+#   --cn NOM                 le certificat en service de ce nom
+#   --format moderne|compatible
+#   --par QUI, --trace BUILD pour le journal (le pipeline les remplit)
+#
+# Le mot de passe arrive par l'entrée, jamais par la ligne de commande : « ps » la montre à tous.
+set -euo pipefail
+# shellcheck source=../lib/commun.sh
+. /usr/local/lib/mboa-pki/commun.sh
+en_tant_que_pki "$@"
+charger_config
+
+cn="" format=moderne par="" trace=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--cn | --format | --par | --trace)
+		[ $# -ge 2 ] || refus "$1 : il manque la valeur"
+		case "$1" in
+		--cn) cn=${2,,} ;;
+		--format) format=$2 ;;
+		--par) par=$2 ;;
+		--trace) trace=$2 ;;
+		esac
+		shift
+		;;
+	-h | --help)
+		sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+		exit 0
+		;;
+	*) refus "option inconnue : $1 (pki-exporter --help)" ;;
+	esac
+	shift
+done
+
+verifier_cn "$cn"
+case "$format" in
+moderne) options=(-keypbe AES-256-CBC -certpbe AES-256-CBC -macalg sha256) ;;
+compatible) options=(-keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1) ;;
+*) refus "format « $format » : moderne ou compatible" ;;
+esac
+par=${par:-${SUDO_USER:-$(id -un)}}
+trace=${trace:-manuel}
+verifier_trace "$par"
+verifier_trace "$trace"
+dossier="$PKI/emis/$cn"
+[ -f "$dossier/certificat.pem" ] || refus "aucun certificat en service ne s'appelle « $cn » (sudo pki-lister)"
+[ -t 1 ] && refus "la sortie est un fichier binaire : redirige-la (… > $cn.p12)"
+
+PKI_MOT_DE_PASSE=""
+IFS= read -r PKI_MOT_DE_PASSE || true
+[ "${#PKI_MOT_DE_PASSE}" -ge 8 ] || refus "le mot de passe du PKCS#12 : 8 caractères au moins"
+export PKI_MOT_DE_PASSE
+
+travail=$(mktemp -d "$PKI/.travail/export.XXXXXX")
+trap 'rm -rf -- "$travail"' EXIT
+openssl pkcs12 -export -inkey "$dossier/cle.pem" -in "$dossier/certificat.pem" -certfile "$dossier/chaine.pem" \
+	-name "$cn" "${options[@]}" -passout env:PKI_MOT_DE_PASSE -out "$travail/export.p12"
+unset PKI_MOT_DE_PASSE
+cat "$travail/export.p12"
+journaliser "exporter cn=$cn serie=$(lire_info "$dossier/infos" serie) format=$format par=$par trace=$trace"
+echo "PKCS#12 de $cn écrit ($format) : la clé, le certificat, et l'intermédiaire." >&2

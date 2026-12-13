@@ -1,0 +1,7 @@
+# keyEncipherment et dataEncipherment : chiffrer des données pour ce certificat (sauvegardes)
+# Profil « donnees » de la PKI de Mboa Market : lu par pki-emettre (openssl ca -extfile).
+basicConstraints       = critical, CA:FALSE
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always
+# Chiffrer, avec une clé RSA : la clé publique enveloppe une clé de session (CMS, openssl cms -encrypt).
+keyUsage               = critical, keyEncipherment, dataEncipherment

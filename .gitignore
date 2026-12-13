@@ -1,0 +1,8 @@
+# Rien de la PKI ne va dans Git : elle vit dans /srv/pki, sur la machine. Ici, seulement le code.
+*.key
+*.pem
+*.crt
+*.csr
+*.crl
+*.p12
+*.pfx

@@ -1,0 +1,8 @@
+# timeStamping : une autorité d'horodatage (RFC 3161), qui date ce qui est signé
+# Profil « horodatage » de la PKI de Mboa Market : lu par pki-emettre (openssl ca -extfile).
+basicConstraints       = critical, CA:FALSE
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always
+# La RFC 3161 exige que cet usage soit critique, et seul.
+keyUsage               = critical, digitalSignature
+extendedKeyUsage       = critical, timeStamping
